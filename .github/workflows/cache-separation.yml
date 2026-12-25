@@ -1,0 +1,66 @@
+name: Cache separation
+on:
+  push:
+    branches: [main, "devin/**"]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  checkout:
+    env:
+      OWNER: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+    name: ${{ matrix.job }}
+    runs-on: mosaic-medium
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {job: sep-831, depth: 1}
+          - {job: sep-3043, depth: 1}
+          - {job: sep-8434, depth: 1}
+          - {job: sep-13081, depth: 1}
+          - {job: sep-15313, depth: 1}
+          - {job: sep-17023, depth: 1}
+          - {job: sep-18604, depth: 1}
+          - {job: sep-32646, depth: 1}
+    steps:
+      - run: |
+          echo "CACHE_ON=${MOSAIC_GIT_CHECKOUT_CACHE:-0}"
+          sudo du -sh /var/lib/docker/.mosaic-cache/git || echo NO_COPY
+          echo "T0=$(date +%s.%N)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: ${{ matrix.depth }}
+      - run: |
+          T1=$(date +%s.%N)
+          echo "RESULT cache=${MOSAIC_GIT_CHECKOUT_CACHE:-0} job=${{ matrix.job }} secs=$(python3 -c "print(round($T1-$T0,2))")"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          echo "RESULT source event=$GITHUB_EVENT_NAME head=${{ github.event.pull_request.head.repo.full_name || github.repository }}"
+          test -z "$(git status --porcelain)"
+          git fsck --connectivity-only 2>&1 | tail -3
+          echo "STATE commits=$(git rev-list --count HEAD) shallow=$(git rev-parse --is-shallow-repository) token_in_copy=$(sudo grep -rlE 'AUTHORIZATION|extraheader' /var/lib/docker/.mosaic-cache/git 2>/dev/null | wc -l)"
+          df -h /var/lib/docker | tail -1
+      - name: Docker layers unique to this job
+        run: |
+          echo "RESULT sticky job=${{ matrix.job }} on=${MOSAIC_STICKY_CACHE:-0} runner=$RUNNER_NAME"
+          mkdir /tmp/d; printf 'FROM ubuntu:24.04\nRUN echo ${{ matrix.job }} > /j && head -c 100000000 /dev/urandom > /a\nRUN head -c 100000000 /dev/urandom > /b\n' > /tmp/d/Dockerfile
+          s=$(date +%s); docker build --progress=plain -t bench /tmp/d > /tmp/b.log 2>&1 || { tail -15 /tmp/b.log; df -h; free -m; exit 1; }; echo "RESULT docker job=${{ matrix.job }} secs=$(( $(date +%s)-s )) cached_layers=$(grep -c CACHED /tmp/b.log) of $(grep -c ^RUN /tmp/d/Dockerfile) disk=$(df -h --output=used,avail /var/lib/docker | tail -1)"; tail -2 /tmp/b.log
+      - name: Standard folders
+        run: |
+          for v in SCCACHE_DIR npm_config_store_dir GOCACHE GOMODCACHE PIP_CACHE_DIR; do
+            d="${!v:-}"; [ -n "$d" ] || { echo "RESULT folder job=${{ matrix.job }} $v=UNSET"; continue; }
+            echo "RESULT folder job=${{ matrix.job }} $v=$(sudo cat "$d/bench-owner" 2>/dev/null || echo NONE)"
+            echo "$OWNER:${{ matrix.job }}" | sudo tee "$d/bench-owner" >/dev/null
+          done
+          for n in registry git; do
+            d=/root/.cargo/$n
+            echo "RESULT folder job=${{ matrix.job }} cargo-$n=$(sudo cat $d/bench-owner 2>/dev/null || echo NONE)"
+            sudo mkdir -p $d; echo "$OWNER:${{ matrix.job }}" | sudo tee $d/bench-owner >/dev/null
+          done
+      - name: Custom disk shared by every job
+        run: |
+          command -v mar-sticky-disk >/dev/null || { echo 'RESULT custom COMMAND_MISSING'; exit 0; }
+          mar-sticky-disk mount --key shared --path /tmp/shared --json
+          echo "RESULT custom job=${{ matrix.job }} owner=$(cat /tmp/shared/owner 2>/dev/null || echo NONE) dir=$(cat /run/mar-sticky-disk.job)"
+          echo "$OWNER:${{ matrix.job }}" > /tmp/shared/owner
