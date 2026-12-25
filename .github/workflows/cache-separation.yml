@@ -10,7 +10,7 @@ jobs:
     env:
       OWNER: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
     name: ${{ matrix.job }}
-    runs-on: mosaic-medium
+    runs-on: mosaic-medium-ubuntu-26.04
     timeout-minutes: 10
     strategy:
       fail-fast: false
